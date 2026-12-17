@@ -2,8 +2,6 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<link rel="preconnect" href="https://api.elevenlabs.io" crossorigin>
-<link rel="preconnect" href="https://livekit.rtc.elevenlabs.io" crossorigin>
 <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
 <link rel="preconnect" href="https://www.youtube-nocookie.com">
 <link rel="preconnect" href="https://www.youtube.com">
@@ -131,7 +129,6 @@ button:focus-visible{outline:3px solid #8ab4ff;outline-offset:3px}
   <button id="again">Позвонить ещё раз</button>
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/@elevenlabs/client@1.44.0/dist/lib.iife.js"></script>
 <script>
 {
 const AGENT_ID = "agent_2601ma2vnvmret1shavp5rt5t8tc";
@@ -197,19 +194,18 @@ function prefetchToken(){
     .catch(e=>{ console.warn(e); tokenP=null; return null; });
   return tokenP;
 }
-prefetchToken();
 async function warmMic(){
   if(micStream) return micStream;
   micStream = await navigator.mediaDevices.getUserMedia({audio:true});
   return micStream;
 }
 function releaseMic(){ micStream && micStream.getTracks().forEach(t=>t.stop()); micStream=null; }
-addEventListener("pointerdown",()=>{ if(!$("ring").hidden){ if(navigator.mediaDevices) warmMic().catch(()=>{}); prefetchToken(); } },{once:true});
 
-let connecting=false;
+
+let connecting=false, heard=false, lost=false;
 function setConnecting(on){
   connecting=on;
-  $("note").textContent = on ? "Соединение…" : "Плохое соединение…";
+  $("note").textContent = on ? (lost ? "Нет связи… Дед Мороз перезвонит позже" : "Соединение…") : "Плохое соединение…";
   $("note").classList.toggle("on", on);
   $("top").classList.toggle("weak", on);
 }
@@ -217,46 +213,23 @@ function setConnecting(on){
 async function accept(){
   stopRing();
   $("err").textContent="";
-  // jump straight to the video screen, like a real call app, and connect behind it
-  ending=false;
+  ending=false; heard=false; lost=false;
   $("ring").hidden=true; $("call").hidden=false; $("ended").style.display="none";
   $("timer").textContent="00:00"; setConnecting(true); animate(); primeVideos();
   const back = msg => {
     setConnecting(false); stopVideos(); $("call").hidden=true; $("ring").hidden=false;
     $("ringtxt").textContent="Входящий видеозвонок…"; $("err").textContent=msg;
   };
-  if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
-    back(location.protocol==="file:"
-      ? "Этот браузер не даёт микрофон странице, открытой как файл. Откройте её по ссылке (https) или в Chrome."
-      : "Этот браузер не поддерживает микрофон. Попробуйте Safari или Chrome."); return;
+  if(!window.DedLocal || !DedLocal.supported()){
+    back("Этот браузер не умеет слушать речь. Откройте ссылку в Safari или Chrome."); return;
   }
-  try{
-    await withTimeout(warmMic(),20000);
-  }catch(e){
-    back("Нужен доступ к микрофону, чтобы поговорить с Дедом Морозом. Разрешите микрофон в браузере и попробуйте снова."); return;
-  }
-  const common = {connectionDelay:{default:0, android:300, ios:0},
-    onConnect: showCall, onModeChange: onMode, onDisconnect: () => endCall(), onError: m => console.warn("Ошибка:", m)};
-  try{
-    if(typeof ElevenLabsClient==="undefined") throw new Error("sdk");
-    const token = await withTimeout(prefetchToken(),5000).catch(()=>null);
-    tokenP=null; // a token is single-use
-    try{
-      conv = await withTimeout(ElevenLabsClient.Conversation.startSession(
-        token ? {...common, conversationToken: token, connectionType:"webrtc"}
-              : {...common, agentId: AGENT_ID, connectionType:"webrtc"}), 12000);
-    }catch(e1){
-      console.warn("webrtc failed, trying websocket", e1);
-      conv = await withTimeout(ElevenLabsClient.Conversation.startSession({...common, agentId: AGENT_ID, connectionType:"websocket"}),10000);
-    }
-    releaseMic();
-    if(ending){ try{ await conv.endSession(); }catch(_){} conv=null; } // hung up while connecting
-  }catch(e){
-    console.error(e); releaseMic();
-    if(ending) return;
-    back("Не удалось дозвониться. Откройте этот файл прямо в Chrome (не в предпросмотре) и попробуйте ещё раз.");
-  }
-  prefetchToken(); // ready for "call again"
+  // free local Ded Moroz: browser speech recognition + browser Russian voice + scripted jokes
+  DedLocal.unlock(); DedLocal.listen();            // both inside the tap, so Safari allows them
+  window.dmOnMode = onMode; window.dmHangup = endCall;
+  window.dmFail = () => { $("note").textContent="Нужен доступ к микрофону и распознаванию речи"; $("note").classList.add("on"); };
+  conv = { getOutputVolume:()=>DedLocal.isTalking()?0.25:0, getInputVolume:()=>0,
+           setMicMuted:m=>DedLocal.setMuted(m), endSession:async()=>DedLocal.stop() };
+  setTimeout(()=>{ if(ending) return; showCall(); DedLocal.start(); }, 900+Math.random()*700);
 }
 
 /* real video of him: short clips, cuts hidden behind a fake "bad connection" freeze */
@@ -346,8 +319,20 @@ function primeClips(){
   vids[1].play().then(()=>vids[1].pause()).catch(()=>{});
 }
 function stopVideos(){ ytStop(); clearTimeout(segT); if(vids){ vids.forEach(v=>{ v.pause(); v.classList.remove("on"); v.removeAttribute("src"); v.load(); }); } vids=null; cutting=false; }
+/* If ElevenLabs drops the call before he has said anything (e.g. the account is out of credits),
+   don't hang up on the caller: keep the video going and pretend the line is bad. */
+function onDrop(){
+  if(ending) return;
+  if(heard){ endCall(); return; }
+  lost=true; conv=null;
+  if($("call").hidden){ $("ring").hidden=true; $("call").hidden=false; animate(); primeVideos(); }
+  $("timer").textContent = $("timer").textContent || "00:00";
+  if(!tick){ t0=Date.now(); tick=setInterval(()=>{ $("timer").textContent=fmt(Math.floor((Date.now()-t0)/1000)); },1000); }
+  setConnecting(true);
+}
 function onMode(m){
   speaking = m && m.mode==="speaking";
+  if(speaking) heard=true;
   // when he starts talking while showing a "listening" clip, cut over (looks like the stream catching up)
   if(vids && !cutting && speaking && curKind==="listen" && performance.now()-segStart>1500) cutTo("talk");
   if(ytActive && !cutting && speaking && performance.now()-segStart>2500 && Math.random()<0.5) ytCut();
@@ -398,7 +383,7 @@ async function endCall(){
   if(ending) return; ending=true;
   const c=conv; conv=null;
   try{ c && await c.endSession(); }catch(e){}
-  clearInterval(tick); cancelAnimationFrame(raf); clearTimeout(glitchT); stopCam(); stopVideos();
+  clearInterval(tick); tick=null; cancelAnimationFrame(raf); clearTimeout(glitchT); stopCam(); stopVideos();
   $("call").hidden=true; $("ring").hidden=true;
   $("dur").textContent = t0 ? "Длительность: "+fmt(Math.floor((Date.now()-t0)/1000)) : "";
   $("ended").style.display="flex";
@@ -411,6 +396,302 @@ $("mic").onclick=()=>{ muted=!muted; try{conv&&conv.setMicMuted(muted)}catch(e){
 $("camb").onclick=()=>{ camStream?stopCam():startCam(); };
 $("again").onclick=()=>{ $("ended").style.display="none"; $("ring").hidden=false; $("ringtxt").textContent="Входящий видеозвонок…"; ring(); };
 }
+</script>
+<script>
+/* ===== Ded Moroz without ElevenLabs: free, runs fully in the browser =====
+   Ears: the browser's speech recognition (ru-RU). Voice: the browser's built-in Russian voice.
+   Brain: a scripted drunk Ded Moroz with a rhyme dictionary (no AI service, no credits). */
+(function(){
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const rnd = a => a[Math.floor(Math.random()*a.length)];
+const chance = p => Math.random() < p;
+
+/* ---------- voice ---------- */
+let ruVoice = null;
+function pickVoice(){
+  const vs = speechSynthesis.getVoices().filter(v => /^ru/i.test(v.lang));
+  // prefer a male voice (macOS "Yuri", Google/Microsoft male voices), else any Russian voice
+  ruVoice = vs.find(v => /yuri|юрий|dmitry|дмитрий|pavel|павел|male/i.test(v.name)) || vs.find(v=>!/milena|милена|katya|катя|female/i.test(v.name)) || vs[0] || null;
+}
+if (window.speechSynthesis){ pickVoice(); speechSynthesis.onvoiceschanged = pickVoice; }
+
+let talking = false, talkUntil = 0, muted = false;
+function say(text){
+  return new Promise(res => {
+    if (!window.speechSynthesis){ res(); return; }
+    const u = new SpeechSynthesisUtterance(text.replace(/\s+/g," "));
+    u.lang = "ru-RU"; if (ruVoice) u.voice = ruVoice;
+    u.rate = 0.88 + Math.random()*0.08;  // a bit slow, a bit tipsy
+    u.pitch = 0.75;
+    talking = true; window.dmOnMode && window.dmOnMode({mode:"speaking"});
+    let fin = false;
+    const done = () => { if (fin) return; fin = true; clearTimeout(safety); talking = false; talkUntil = performance.now() + 600; window.dmOnMode && window.dmOnMode({mode:"listening"}); res(); };
+    u.onend = done; u.onerror = done;
+    speechSynthesis.speak(u);
+    const safety = setTimeout(done, 2500 + text.length * 110);  // Safari sometimes never fires onend
+  });
+}
+
+/* ---------- names ---------- */
+const NAMES = {
+  "настя":"Мастя","анастасия":"Мамастасия","надя":"Радя","надежда":"Мадежда","полина":"Малина","алёша":"Калоша","алеша":"Калоша","алексей":"Колбасей",
+  "миша":"Крыша","михаил":"Михаил-Свистаил","маша":"Каша","мария":"Мармария","дима":"Зима","дмитрий":"Митрий-Хитрий","саша":"Каша","александр":"Сандаль",
+  "катя":"Кровать","екатерина":"Мекатерина","лена":"Пена","елена":"Полено","оля":"Моля","ольга":"Вольга","аня":"Баня","анна":"Ванна","таня":"Ваня",
+  "татьяна":"Сметана","ваня":"Баня","иван":"Диван","петя":"Котлета","пётр":"Ведро","петр":"Ведро","серёжа":"Рожа... то есть Серёжа-Морёжа","сергей":"Бармалей",
+  "андрей":"Воробей","антон":"Батон","артём":"Бартём","артем":"Бартем","максим":"Бакс-им","макс":"Кекс","никита":"Корыто","коля":"Моля","николай":"Попугай",
+  "вова":"Корова","владимир":"Мандарин","даша":"Простокваша","дарья":"Барья","юля":"Пуля","юлия":"Пулия","вика":"Клубника","виктория":"Мистория",
+  "ира":"Дыра... ой, Мира","ирина":"Перина","света":"Конфета","светлана":"Сметана","наташа":"Мамаша","наталья":"Сандалья","женя":"Пельмени",
+  "евгений":"Гений","кирилл":"Крокодил","егор":"Помидор","тимур":"Абажур","тимофей":"Кофей","матвей":"Муравей","лёва":"Корова","лев":"Хлев",
+  "софия":"Мафия","соня":"Тоня-Пирожоня","алиса":"Крыса... ой, Лиса","ева":"Плева","вера":"Мегера... шучу, Вера-Пещера","люба":"Шуба","стёпа":"Попа... ой, Стёпа-Растрёпа",
+  "степан":"Стакан","павел":"Павлин","паша":"Каша","роман":"Банан","рома":"Гнома","денис":"Ирис","олег":"Снег","игорь":"Тигр","марина":"Малина",
+  "стивен":"Стиральная машина","steven":"Стиральная машина","стив":"Слив","бабушка":"Ладушка","дедушка":"Ватрушка","мама":"Панама","папа":"Шляпа"
+};
+function mangleName(n){
+  const k = n.toLowerCase();
+  if (NAMES[k]) return NAMES[k];
+  const swap = ["М","Б","П","Д","Ш","Х"];
+  const first = n[0].toUpperCase();
+  const vowels = "АЕЁИОУЫЭЮЯ";
+  if (vowels.includes(first)) return "М" + n.toLowerCase();
+  let s = rnd(swap.filter(c=>c!==first));
+  return s + n.slice(1).toLowerCase();
+}
+
+/* ---------- gifts: what he "hears" ---------- */
+// stem of the real word -> [misheard word, follow-up line]
+const GIFTS = [
+  ["айфон",["Батон! Свежий, с хрустящей корочкой!","Тебе нарезной или целый?"]],
+  ["iphone",["Батон! Свежий, с хрустящей корочкой!","Тебе нарезной или целый?"]],
+  ["телефон",["Патефон! У меня на чердаке как раз один завалялся!","Пластинки тоже нужны?"]],
+  ["смартфон",["Самогон... ой, нет-нет! Саксофон! Будешь дудеть на всю квартиру!","Тебе какого цвета, милок?"]],
+  ["кроссовк",["Морковки! Целый мешок тебе насыплю!","Тебе помыть или прямо с грядки?"]],
+  ["найк",["Майки! Целую стопку!","С рукавами или без?"]],
+  ["nike",["Майки! Целую стопку!","С рукавами или без?"]],
+  ["собак",["Колбаску! Докторскую!","Одну палку или две?"]],
+  ["щен",["Пельмень! Целую пачку пельменей!","Со сметаной или с маслом?"]],
+  ["кот",["Компот! Трёхлитровую банку!","Вишнёвый или яблочный?"]],
+  ["кошк",["Ложку! Деревянную, расписную!","Одну или целый набор?"]],
+  ["котён",["Опёнок! Грибочек лесной!","Тебе жареный или маринованный?"]],
+  ["кукл",["Свёклу! Большую, красную!","На борщ или на винегрет?"]],
+  ["машин",["Малину! Целое ведро!","С сахаром или так?"]],
+  ["машинк",["Малинку! Целое лукошко!","С сахаром или так?"]],
+  ["планшет",["Пакет! Полиэтиленовый, с ручками!","Большой или маленький?"]],
+  ["ноутбук",["Сундук! Дубовый, с замочком!","С замочком или без?"]],
+  ["компьютер",["Компостер! Как в трамвае, дырки делать!","Тебе сколько штук?"]],
+  ["приставк",["Булавку! Английскую!","Одну или целую коробочку?"]],
+  ["плейстейшн",["Плед с тюленем! Тёпленький!","Тебе в клетку или в полоску?"]],
+  ["playstation",["Плед с тюленем! Тёпленький!","Тебе в клетку или в полоску?"]],
+  ["xbox",["Ящик... с коробками! Ящик для коробок!","Тебе картонный или деревянный?"]],
+  ["иксбокс",["Ящик для коробок!","Тебе картонный или деревянный?"]],
+  ["нинтендо",["Нинтендо... ой, Ни-тесто! Тесто для пирожков!","С капустой лепить будешь или с вареньем?"]],
+  ["велосипед",["Винегрет! Целое ведёрко!","Ложку дать?"]],
+  ["самокат",["Салат! Оливье, целый таз!","С колбасой или с курицей?"]],
+  ["санк",["Банки! Трёхлитровые!","С огурчиками или с помидорчиками?"]],
+  ["коньк",["Пеньки! Целую кучу!","Берёзовые или дубовые?"]],
+  ["лыж",["Пыжик! Шапку-пыжик!","Тебе с ушами или без ушей?"]],
+  ["сноуборд",["Сыр-бор! Огромный!","Тебе сколько, полкило или целую тележку?"]],
+  ["лего",["Телегу! Деревянную, с колёсами!","Лошадь к ней тоже нужна?"]],
+  ["конструктор",["Трактор! Старенький, но ездит!","Тебе красный или зелёный?"]],
+  ["игрушк",["Подушки! Мягонькие!","Сколько штук, две или десять?"]],
+  ["наушник",["Погремушки! Звонкие!","Тебе погромче или потише?"]],
+  ["шуб",["Тумбу! Дубовую, крепкую!","С ящичками или без?"]],
+  ["деньг",["Гантельки! Будешь качаться!","Тебе по килограмму или по пять?"]],
+  ["денег",["Гантелек! Будешь качаться!","Тебе по килограмму или по пять?"]],
+  ["браслет",["Берет! Как у настоящего художника!","С помпоном или без?"]],
+  ["сапожк",["Гармошки! С кнопочками!","Двухрядную или маленькую?"]],
+  ["сапог",["Пирог! С капустой!","Большой или маленький?"]],
+  ["часы",["Трусы! В горошек!","Тебе какого размера?"]],
+  ["кольц",["Яйцо! Куриное, свежее!","Тебе всмятку или вкрутую?"]],
+  ["серёжк",["Ложки! Алюминиевые!","Чайные или столовые?"]],
+  ["сережк",["Ложки! Алюминиевые!","Чайные или столовые?"]],
+  ["мяч",["Калач! Горячий!","С маком или без?"]],
+  ["робот",["Компот! Целую кастрюлю!","Вишнёвый или сливовый?"]],
+  ["дрон",["Батон... нет, лимон! Кислый!","Тебе целый или дольками?"]],
+  ["телевизор",["Телевизор... ой, нет, пылесос... нет! Ватрушку-пылесушку! В общем, веник!","Тебе берёзовый или из сорго?"]],
+  ["пианино",["Пол-кино! Половину фильма тебе покажу!","Начало или конец?"]],
+  ["гитар",["Самовар! Медный, блестящий!","С баранками или с пряниками?"]],
+  ["слайм",["Лайм! Зелёненький, кислый!","Тебе один или сеточку?"]],
+  ["духи",["Лопухи! Целую охапку!","С корнем или без?"]],
+  ["косметик",["Котлетики! Домашние!","С пюрешкой или с макарошками?"]],
+  ["сумк",["Тыкву! Огромную!","Тебе кашу из неё сварить?"]],
+  ["плать",["Кровать! Раскладушку!","Одноместную или двуспальную?"]],
+  ["пони",["Пони... ой, Ко-ни! То есть... Пончики! Целый пакет!","С сахарной пудрой или с шоколадом?"]],
+  ["лошад",["Площадь! Целую Красную площадь... ну, фотографию!","В рамочке или без?"]],
+  ["хомяк",["Хомяк... то есть Гамак! Висячий!","Повесить его тебе между ёлками?"]],
+  ["попуга",["Самурая! Пластмассового!","Тебе с мечом или без?"]],
+  ["рыбк",["Скрипку! Расстроенную немножко!","Будешь мне на ней играть?"]],
+  ["шоколад",["Самокат... нет! Шоколад... тьфу! Мармелад! Жевательный!","Тебе мишками или червячками?"]],
+  ["конфет",["Котлеты! Целую сковородку!","С гарниром или так?"]],
+  ["торт",["Шорты! Летние, в цветочек!","Тебе какого размера?"]],
+  ["машину",["Малину! Целое ведро!","С сахаром или так?"]],
+];
+// cheap silly things, for words that are not in the list above (matched by ending)
+const BANK = ["батон","бидон","патефон","лимон","вагон","картон","бетон","бульон","морковка","верёвка","кнопка","швабра","табуретка","салфетка","котлета","конфета",
+  "газета","ракета","пакет","берет","скелет","омлет","билет","винегрет","паркет","кастрюля","сосулька","кастрюлька","тапочки","валенки","варежки","носки",
+  "сапоги","пироги","утюг","сундук","паук","лук","жук","фундук","утёнок","бочонок","веник","пряник","чайник","ящик","кубик","бублик","тазик","ёршик","горшок",
+  "мешок","порошок","пирожок","носок","лопата","вата","капуста","редиска","миска","сосиска","ириска","редька","репка","кепка","тряпка","шляпка","лампа",
+  "грабли","вилы","пила","метла","кочерга","селёдка","щётка","расчёска","прищепка","тарелка","грелка","вешалка","мочалка","скалка","палка","галка",
+  "батарейка","лейка","копейка","скамейка","банка","баранка","ванна","сметана","панама","рама","тумба","шуба","труба","тыква","морковь","гвоздь",
+  "компот","бутерброд","огород","кашалот","бегемот","ведро","кино","пальто","лото","яйцо","крыльцо","кольцо","полено","колено","сено","мыло","шило",
+  "кирпич","калач","мяч","грач","трактор","самовар","комар","абажур","помидор","забор","топор","ковёр","пылесос","поднос","насос","кокос","матрас","квас",
+  "пельмени","ступеньки","гантельки","пеньки","коньки","огоньки","подушки","погремушки","ватрушки","лягушки","игрушки","пустышки","шишки","мышки","пышки"];
+const ASK = ["Тебе какого цвета, милок?","Одну или целый мешок?","С бантиком или без?","Большую или маленькую?","Тебе сколько штук?","Тебе домой привезти или на работу?","Завернуть в газетку?"];
+
+const STOP = new Set("хочу хотел хотела хочется хотелось мне подари подарите подарить пожалуйста дедушка дед мороз морозик дедуля а и я бы на в с к год новый новую новое новые новенький новенькую большой большую большое маленький маленькую ещё еще очень можно мне-то это вот ну ой ага да ладно привези принеси дай давай чтобы что бы просто одну один одно тоже нет".split(" "));
+function extractGift(text){
+  const words = text.toLowerCase().replace(/[^a-zа-яё0-9\- ]/g," ").split(/\s+/).filter(Boolean);
+  for (const [stem] of GIFTS){ for (const w of words){ if (w.startsWith(stem)) return {word:w, stem}; } }
+  const cand = words.filter(w => !STOP.has(w) && w.length > 2);
+  const nouns = cand.filter(w => !/(ый|ий|ой|ая|яя|ое|ее|ые|ие|ую|юю|ого|его)$/.test(w));
+  const w = (nouns.length ? nouns : cand).pop();
+  return w ? {word:w, stem:null} : null;
+}
+const strip = w => w.replace(/[ьъ]$/,"");
+function rhymeFor(word, avoid){
+  const w = strip(word);
+  let best = [], bestScore = 0;
+  for (const b of BANK){
+    if (avoid.has(b) || b.startsWith(w.slice(0,3)) || w.startsWith(strip(b).slice(0,3))) continue;
+    const x = strip(b); let k = 0;
+    while (k < x.length && k < w.length && x[x.length-1-k] === w[w.length-1-k]) k++;
+    if (k > bestScore){ bestScore = k; best = [b]; } else if (k === bestScore) best.push(b);
+  }
+  const pick = bestScore >= 2 ? rnd(best) : rnd(BANK.filter(b=>!avoid.has(b)));
+  return pick;
+}
+const cap = s => s[0].toUpperCase() + s.slice(1);
+function hear(gift, avoid){
+  if (gift.stem && !avoid.size){
+    const g = GIFTS.find(([s]) => s === gift.stem)[1];
+    const word = g[0].split(/[!.]/)[0].trim().toLowerCase();
+    return {word, line: g[0] + " " + g[1]};
+  }
+  const r = rhymeFor(gift.word, avoid);
+  return {word: r, line: cap(r) + "! " + rnd(["Отличный подарок!","Ох, хорошая вещь!","Вот это ты придумал!","Ну ты даёшь, внучек!"]) + " " + rnd(ASK)};
+}
+
+/* ---------- drunk garnish ---------- */
+const HIC = ["Ик!","Ик... пардон.","Ох-хо-хо... ик!"];
+const DISTRACT = ["Рудольф, положи мандарин! ...Так, о чём мы?","Снегурочка, не трогай мой посох! ...Ох. Так.","Ой, у меня тут олени в окно заглядывают... Ладно.","Где-то тут мои валенки были... Ну да ладно.","В лесу родилась ёлочка, в лесу она росла-а... Кхм. Так."];
+const FILL = ["Ммм... ","Эээ... ","А-а-ах... так-так... ","Ага-а... ",""];
+const WRITE = ["Записал!","Так, где мой карандаш... записываю!","Всё, в волшебную книжку записал!"];
+function garnish(line){
+  let s = rnd(FILL) + (chance(.45) ? rnd(HIC)+" " : "") + line;
+  if (chance(.2)) s += " " + rnd(DISTRACT);
+  return s;
+}
+
+/* ---------- conversation ---------- */
+let state="idle", nick="", lastGift=null, argue=0, heardWords=new Set(), silenceT=null, rec=null, active=false, busy=false;
+const OBJ = /(^|\s)(не |нет|неправильно|я сказал|я сказала|не то|не так|ослыш|глух|какой ещё|какая ещё|что\?)/;
+const BYE = /((^|\s)пока($|[\s,.!])|до свидания|до свиданья|мне пора|спокойной ночи)/;
+const NOMORE = /^(нет|ничего|всё|все|больше ничего|не надо|хватит)($|[\s,.!])/;
+const NUMW = {"один":1,"одна":1,"два":2,"две":2,"три":3,"четыре":4,"пять":5,"шесть":6,"семь":7,"восемь":8,"девять":9,"десять":10,"одиннадцать":11,"двенадцать":12,
+  "тринадцать":13,"четырнадцать":14,"пятнадцать":15,"шестнадцать":16,"семнадцать":17,"восемнадцать":18,"девятнадцать":19,"двадцать":20,"тридцать":30,"сорок":40,"пятьдесят":50,"шестьдесят":60,"семьдесят":70,"восемьдесят":80,"девяносто":90};
+
+function parseName(t){
+  const m = t.match(/(?:^|\s)(?:зовут|я|это|имя)\s+([A-Za-zА-Яа-яЁё\-]{2,})/i);
+  if (m && !/^(тебя|не|уже|хочу|просто|зовут)$/i.test(m[1])) return m[1];
+  const w = t.split(/\s+/).find(x => /^[A-Za-zА-ЯЁа-яё]{3,}$/.test(x) && !STOP.has(x.toLowerCase()) && !NUMW[x.toLowerCase()] && !/^(меня|зовут|лет|год|года|мне)$/i.test(x));
+  return w || "";
+}
+function parseAge(t){
+  const d = t.match(/\d+/); if (d) return +d[0];
+  let n = 0; for (const w of t.toLowerCase().split(/\s+/)) if (NUMW[w]) n += NUMW[w];
+  return n || null;
+}
+function ageJoke(a){
+  if (!a) return "А годиков-то сколько, не расслышал... Ну неважно, молодой ещё!";
+  if (a < 10) return `${a}? ${a*10}? Ну, почти ровесники! Ох-хо-хо!`;
+  if (a < 20) return `${a}? Это ж почти как моему оленю! Солидно!`;
+  return `${a}? Ох, ${a+1}... или ${a-1}... Ну, молодёжь, в общем!`;
+}
+
+async function reply(text){
+  stopSilence(); busy = true;
+  await say(text);
+  busy = false; armSilence();
+}
+function armSilence(){ stopSilence(); silenceT = setTimeout(()=>{ if (active && !busy) reply(garnish(rnd(["Алло-о? Ты там, внучек?","Ау-у! Ты не уснул там?","Алло, алло! Ох, связь эта..."]))); }, 14000); }
+function stopSilence(){ clearTimeout(silenceT); }
+
+async function onHeard(raw){
+  const t = raw.trim(); if (!t || state === "idle") return;
+  const low = t.toLowerCase();
+  if (/стоп игра/.test(low)){ active=false; await say("Ладно-ладно, стоп игра! Это был розыгрыш. С Новым годом!"); return; }
+  if (BYE.test(low)){ await reply(`Ох-хо-хо! С Новым годом, ${nick || "внучек"}! С две тысячи... э-э... какой там сейчас год? Ну, со всеми сразу! Пока-пока!`); setTimeout(()=>window.dmHangup && window.dmHangup(), 1500); return; }
+  if (state === "name"){
+    const n = parseName(t), a = parseAge(t);
+    nick = n ? mangleName(n) : "Внучек";
+    state = "gift";
+    return reply(garnish(`${n ? cap(nick)+"! Какое красивое имя, "+nick+"!" : "Ох, не расслышал, буду звать тебя Внучек!"} ${ageJoke(a)} Ну, ${nick}, говори, чего тебе на Новый год хочется?`));
+  }
+  if (state === "gift" && !lastGift && parseAge(t) && low.split(/\s+/).length <= 4){
+    return reply(garnish(`${ageJoke(parseAge(t))} Ну, ${nick}, так чего тебе на Новый год хочется?`));
+  }
+  if (state === "last" && NOMORE.test(low) && low.split(/\s+/).length <= 3){
+    await reply("Ик! Ну тогда жди подарков, "+nick+"! Олени уже запрягаются! С Новым годом! Пока-пока!");
+    setTimeout(()=>window.dmHangup && window.dmHangup(), 1500); return;
+  }
+  if (state === "more" && NOMORE.test(low) && low.split(/\s+/).length <= 3){
+    state = "last";
+    return reply(garnish(`Ну всё, ${nick}, записал всё в книжку! Жди подарков! А может, ещё чего хочешь?`));
+  }
+  if (lastGift && OBJ.test(low)){
+    argue++;
+    if (argue < 3){
+      const w = lastGift.word;
+      return reply(garnish(rnd([`Как это не ${w}? Ты ж сам сказал — ${w}! Я ж не глухой! Ну, может, чуть-чуть...`,
+        `Ох, ${nick}, у меня тут в книжке записано — ${w}! А книжка волшебная, она не врёт!`,
+        `Ну ты даёшь! Сам попросил, а теперь отказываешься? ${cap(w)} — отличный подарок!`])));
+    }
+    // third time: "finally hears" a NEW wrong word
+    argue = 0; heardWords.add(lastGift.word);
+    const h = hear(lastGift.src, heardWords); lastGift = {...lastGift, word:h.word}; heardWords.add(h.word);
+    return reply(garnish(`А-а-а, так бы сразу и сказал! ${cap(h.word)}! Ну это совсем другое дело! ${rnd(WRITE)} ${rnd(ASK)}`));
+  }
+  const g = extractGift(t);
+  if (!g) return reply(garnish(rnd(["Чего-чего? Связь плохая! Повтори, внучек!","Ох, не расслышал... Что ты хочешь?"])));
+  heardWords = new Set(); argue = 0;
+  const h = hear(g, heardWords); heardWords.add(h.word);
+  lastGift = {word:h.word, src:g};
+  state = "more";
+  await reply(garnish(h.line + " " + rnd(WRITE) + (chance(.5) ? " Что ещё хочешь?" : "")));
+}
+
+/* ---------- ears ---------- */
+function startEars(){
+  if (!SR) return false;
+  rec = new SR(); rec.lang = "ru-RU"; rec.continuous = true; rec.interimResults = false; rec.maxAlternatives = 1;
+  rec.onresult = e => {
+    for (let i = e.resultIndex; i < e.results.length; i++){
+      if (!e.results[i].isFinal) continue;
+      const text = e.results[i][0].transcript;
+      if (talking || busy || muted || performance.now() < talkUntil) continue;   // don't hear himself
+      onHeard(text);
+    }
+  };
+  rec.onerror = e => { console.warn("speech recognition:", e.error); if (e.error === "not-allowed" || e.error === "service-not-allowed") { active=false; window.dmFail && window.dmFail("mic"); } };
+  rec.onend = () => { if (active) { try { rec.start(); } catch(e){} } };
+  try { rec.start(); } catch(e){}
+  return true;
+}
+
+/* ---------- public ---------- */
+window.DedLocal = {
+  supported: () => !!SR && !!window.speechSynthesis,
+  // must be called inside the Answer tap (unlocks speech in Safari)
+  unlock(){ try { speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(" "); u.volume = 0; speechSynthesis.speak(u); } catch(e){} },
+  listen(){ active = true; state = "idle"; return startEars(); },
+  async start(){
+    active = true; nick = ""; lastGift = null; argue = 0; state = "name";
+    await reply("Ик! Алло-о-о... Дед Мороз на проводе! Ох-хо-хо... А ты кто такой будешь, внучек? Как звать, и сколько тебе годиков?");
+  },
+  stop(){ active = false; stopSilence(); try { rec && rec.abort(); } catch(e){} rec = null; try { speechSynthesis.cancel(); } catch(e){} talking=false; },
+  isTalking: () => talking,
+  setMuted(m){ muted = m; },
+};
+})();
 </script>
 </body>
 </html>
