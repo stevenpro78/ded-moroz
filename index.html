@@ -5,6 +5,8 @@
 <link rel="preconnect" href="https://api.elevenlabs.io" crossorigin>
 <link rel="preconnect" href="https://livekit.rtc.elevenlabs.io" crossorigin>
 <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="preconnect" href="https://www.youtube-nocookie.com">
+<link rel="preconnect" href="https://www.youtube.com">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Видеозвонок — Дед Мороз</title>
 <style>
@@ -43,6 +45,11 @@ button{font:inherit;color:inherit;border:0;cursor:pointer}
 #remote .vid.on{opacity:1}
 #remote.lag .vid{filter:blur(3px) saturate(.8)}
 #remote.cut .vid{filter:blur(9px) saturate(.5) brightness(.85)}
+#ytwrap{position:absolute;inset:0;overflow:hidden;pointer-events:none;opacity:0;transition:filter .25s}
+#ytwrap.on{opacity:1}
+#ytwrap iframe{position:absolute;top:50%;left:50%;width:177.78vh;height:100vh;min-width:100%;min-height:56.25vw;transform:translate(-50%,-50%) scale(1.18);border:0}
+#remote.lag #ytwrap{filter:blur(3px) saturate(.8)}
+#remote.cut #ytwrap{filter:blur(16px) saturate(.5) brightness(.8)}
 
 .top{position:absolute;top:0;left:0;right:0;padding:16px 20px;display:flex;align-items:center;gap:12px;
   background:linear-gradient(#000a,#0000);z-index:2}
@@ -97,6 +104,7 @@ button:focus-visible{outline:3px solid #8ab4ff;outline-offset:3px}
   <div id="remote">
     <div class="frame" id="still"></div>
     <div class="frame" id="talk"></div>
+    <div id="ytwrap"><div id="yt"></div></div>
     <video class="vid" id="va" muted playsinline preload="auto"></video>
     <video class="vid" id="vb" muted playsinline preload="auto"></video>
   </div>
@@ -132,6 +140,9 @@ const IMG_TALK = "";
 const $ = id => document.getElementById(id);
 
 $("ava").style.backgroundImage = `url(${IMG_STILL})`;
+// use the YouTube video's own thumbnail (his face) for the ringing screen and the first frame, if it loads
+(function(){ const im=new Image(); im.onload=()=>{ if(im.naturalWidth>200){ $("ava").style.backgroundImage=`url(${im.src})`; $("still").style.backgroundImage=`url(${im.src})`; } };
+  im.src="https://i.ytimg.com/vi/rEFoNRX-ymY/hqdefault.jpg"; })();
 $("still").style.backgroundImage = `url(${IMG_STILL})`;
 $("talk").style.backgroundImage = `url(${IMG_TALK || IMG_STILL})`;
 
@@ -286,19 +297,60 @@ async function cutTo(kind){
   setTimeout(()=>{ $("remote").classList.remove("cut"); if(connecting) setConnecting(true); else { $("note").classList.remove("on"); $("top").classList.remove("weak"); } }, 250);
   cutting=false; scheduleCut();
 }
+/* Steven's chosen YouTube video as the feed (embedded, muted; we jump around in it and hide each jump behind a fake bad connection).
+   If the video can't be embedded, we fall back to the stock clips above. */
+const YT_ID = "rEFoNRX-ymY";
+let yt=null, ytOK=false, ytFailed=false, ytT=null, ytActive=false;
+window.onYouTubeIframeAPIReady = () => {
+  yt = new YT.Player("yt", { videoId: YT_ID, host:"https://www.youtube-nocookie.com",
+    playerVars:{autoplay:0, controls:0, disablekb:1, fs:0, modestbranding:1, playsinline:1, rel:0, iv_load_policy:3, mute:1, cc_load_policy:0},
+    events:{
+      onReady: ()=>{ ytOK=true; try{ yt.mute(); }catch(e){} },
+      onError: ()=>{ ytFailed=true; if(ytActive){ ytStop(); primeClips(); } },
+    }});
+};
+(function(){ const t=document.createElement("script"); t.src="https://www.youtube.com/iframe_api"; document.head.appendChild(t); })();
+function ytRandomTime(){
+  const d = yt.getDuration ? yt.getDuration() : 0;
+  if(!d || d < 20) return 0;
+  return 5 + Math.random()*(d-20);           // skip intro and outro
+}
+function ytStart(){
+  ytActive=true;
+  try{ yt.mute(); yt.seekTo(ytRandomTime(), true); yt.playVideo(); }catch(e){}
+  $("ytwrap").classList.add("on"); segStart=performance.now(); ytSchedule();
+}
+function ytSchedule(){ clearTimeout(ytT); ytT=setTimeout(ytCut, 3500+Math.random()*4500); }
+function ytCut(){
+  if(!ytActive || cutting) return; cutting=true; clearTimeout(ytT);
+  $("remote").classList.add("cut"); $("note").textContent="Плохое соединение…"; $("note").classList.add("on"); $("top").classList.add("weak");
+  setTimeout(()=>{ try{ yt.seekTo(ytRandomTime(), true); yt.playVideo(); }catch(e){} }, 150);
+  setTimeout(()=>{
+    $("remote").classList.remove("cut");
+    if(connecting) setConnecting(true); else { $("note").classList.remove("on"); $("top").classList.remove("weak"); }
+    cutting=false; segStart=performance.now(); ytSchedule();
+  }, 800+Math.random()*700);
+}
+function ytStop(){ ytActive=false; clearTimeout(ytT); cutting=false; $("ytwrap").classList.remove("on"); try{ yt.pauseVideo(); }catch(e){} }
+
 // called inside the Answer click so mobile Safari lets the videos play
 function primeVideos(){
+  if(ytOK && !ytFailed){ ytStart(); return; }
+  primeClips();
+}
+function primeClips(){
   if(vids) return;
   vids=[$("va"),$("vb")];
   vids.forEach(v=>{ v.muted=true; v.playsInline=true; v.addEventListener("ended",()=>cutTo(speaking?"talk":"listen")); });
   loadInto(vids[0],"listen").then(()=>vids[0].play().then(()=>{ vids[0].classList.add("on"); segStart=performance.now(); scheduleCut(); }).catch(()=>{}));
   vids[1].play().then(()=>vids[1].pause()).catch(()=>{});
 }
-function stopVideos(){ clearTimeout(segT); if(vids){ vids.forEach(v=>{ v.pause(); v.classList.remove("on"); v.removeAttribute("src"); v.load(); }); } vids=null; cutting=false; }
+function stopVideos(){ ytStop(); clearTimeout(segT); if(vids){ vids.forEach(v=>{ v.pause(); v.classList.remove("on"); v.removeAttribute("src"); v.load(); }); } vids=null; cutting=false; }
 function onMode(m){
   speaking = m && m.mode==="speaking";
   // when he starts talking while showing a "listening" clip, cut over (looks like the stream catching up)
   if(vids && !cutting && speaking && curKind==="listen" && performance.now()-segStart>1500) cutTo("talk");
+  if(ytActive && !cutting && speaking && performance.now()-segStart>2500 && Math.random()<0.5) ytCut();
 }
 
 function showCall(){
